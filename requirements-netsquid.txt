@@ -1,0 +1,9 @@
+# NetSquid não está no PyPI público: instale com suas credenciais do índice oficial, por exemplo:
+#   pip install --extra-index-url https://<usuario>:<senha>@pypi.netsquid.org netsquid
+# Verifique a compatibilidade de versões de Python/numpy do NetSquid antes de instalar o restante
+# (o requirements.txt da raiz fixa numpy 2.1.0; use um ambiente separado se houver conflito).
+# NetSquid roda em Linux/macOS (no Windows, use WSL).
+netsquid
+networkx
+matplotlib
+pytest
