@@ -1,4 +1,6 @@
 """Motor de simulação: constrói a rede NetSquid (nós, memórias, canais) e executa transmissões."""
+from collections import defaultdict, deque
+
 import numpy as np
 import networkx as nx
 import netsquid as ns
@@ -9,10 +11,33 @@ from netsquid.components.models.qerrormodels import DepolarNoiseModel, FibreLoss
 from netsquid.nodes import Node
 from netsquid.qubits import ketstates as ks
 from netsquid.qubits.qformalism import QFormalism
+from pydynaa import Entity, EventExpression, EventType
 
 from .config import BackendConfig
 from .metrics import RoundResult, TransferResult
 from . import protocols as P
+
+class Mailbox(Entity):
+    """Caixa de correio por porta de entrada. A fila interna das portas do NetSquid não retém mensagens
+    que chegam quando ninguém está esperando; aqui cada chegada (via handler da porta) é guardada e
+    acorda, no mesmo instante simulado, os protocolos que aguardam."""
+    arrival = EventType("MAILBOX_ARRIVAL", "uma mensagem chegou a uma porta de entrada")
+
+    def __init__(self):
+        super().__init__()
+        self.boxes = defaultdict(deque)
+
+    def put(self, key, message):
+        self.boxes[key].append(message)
+        self._schedule_now(self.arrival)
+
+    def get(self, key):
+        box = self.boxes[key]
+        return box.popleft() if box else None
+
+    def expr(self):
+        return EventExpression(source=self, event_type=self.arrival)
+
 
 INPUT_STATES = {"s0": ks.s0, "s1": ks.s1, "h0": ks.h0, "h1": ks.h1, "y0": ks.y0, "y1": ks.y1}
 
@@ -28,6 +53,7 @@ class NetSquidEngine:
         self.rng = np.random.default_rng(seed)
         self.nodes, self.edge_length = {}, {}
         self.graph = None
+        self.mailbox = Mailbox()
 
     # ---------- construção da rede ----------
     def _memory(self, name):
@@ -45,6 +71,11 @@ class NetSquidEngine:
             for v in graph.neighbors(n):
                 ports += [f"qout_{v}", f"qin_{v}", f"cout_{v}", f"cin_{v}"]
             self.nodes[n] = Node(f"node_{n}", ID=int(n), qmemory=self._memory(f"mem_{n}"), port_names=ports)
+        self.mailbox = Mailbox()
+        for n, node in self.nodes.items():
+            for pname, port in node.ports.items():
+                if pname.startswith(("qin_", "cin_")):
+                    port.bind_input_handler(self._make_handler((int(n), pname)))
         ch = self.config.channel
         for u, v, data in graph.edges(data=True):
             L = float(data.get("length_km", ch.length_km))
@@ -64,6 +95,11 @@ class NetSquidEngine:
                 self.nodes[a].ports[f"cout_{b}"].connect(cch.ports["send"])
                 cch.ports["recv"].connect(self.nodes[b].ports[f"cin_{a}"])
         return self
+
+    def _make_handler(self, key):
+        def handler(message):
+            self.mailbox.put(key, message)
+        return handler
 
     # ---------- tempo ----------
     @property
@@ -85,7 +121,24 @@ class NetSquidEngine:
         return 2.0 * delay * self.config.timeout_margin + 1.0
 
     # ---------- execução ----------
+    def _drain_ports(self, route):
+        """Descarta mensagens/qubits sobrando nas caixas de entrada (evita vazar estado entre rodadas).
+        Devolve {'nó:porta': quantidade} das que tinham algo não lido (diagnóstico)."""
+        sobras = {}
+        for n in route:
+            for pname in self.nodes[n].ports:
+                if pname.startswith(("qin_", "cin_")):
+                    key = (int(n), pname)
+                    msg = self.mailbox.get(key)
+                    while msg is not None:
+                        sobras[f"{n}:{pname}"] = sobras.get(f"{n}:{pname}", 0) + 1
+                        if pname.startswith("qin_"):
+                            P._discard(msg.items)
+                        msg = self.mailbox.get(key)
+        return sobras
+
     def _clear(self, route):
+        self._drain_ports(route)
         for n in route:
             mem = self.nodes[n].qmemory
             for pos in range(self.config.memory.num_positions):
@@ -109,19 +162,27 @@ class NetSquidEngine:
         k, N = ctx.k, self.nodes
         senders = [P.LinkSenderProtocol(N[route[i]], route[i + 1], i, ctx) for i in range(k)]
         recvs = [P.LinkReceiverProtocol(N[route[i + 1]], route[i], i, ctx) for i in range(k)]
-        swaps = [P.SwapProtocol(N[route[i]], route[i + 1], recvs[i - 1], senders[i], ctx) for i in range(1, k)]
-        fwds = [P.ForwardProtocol(N[route[i]], route[i - 1], route[i + 1], ctx) for i in range(1, k)]
+        swaps = [P.SwapProtocol(N[route[i]], route[i - 1], route[i + 1], recvs[i - 1], senders[i], ctx)
+                 for i in range(1, k)]
         alice = P.AliceProtocol(N[route[0]], route[1], senders[0], ctx)
         bob = P.BobProtocol(N[route[k]], route[k - 1], recvs[k - 1], ctx)
-        allp = senders + recvs + swaps + fwds + [alice, bob]
+        allp = senders + recvs + swaps + [alice, bob]
         for p in allp:
             p.start()
         ns.sim_run()                      # roda até esgotar os eventos (tentativas são limitadas)
         for p in allp:
             p.stop()
+        sobras = self._drain_ports(route)
         self._clear(route)
         if not ctx.success and ctx.fail_reason is None:
-            ctx.fail_reason = "transmissão não concluída"
+            ctx.fail_reason = (
+                "transmissão não concluída | "
+                f"enlace(remetente)={[int(p.success) for p in senders]} "
+                f"enlace(receptor)={[int(p.success) for p in recvs]} "
+                f"swaps={[int(p.success) for p in swaps]} alice={int(alice.success)} "
+                f"msgs_bob={bob.got}/1 tentativas={[ctx.link_attempts.get(i) for i in range(k)]} "
+                f"nao_lidas={sobras} etapas_swaps={[p.stage for p in swaps]} etapa_bob={bob.stage} "
+                f"trace={ctx.trace[-40:]}")
         return RoundResult(route=route, success=ctx.success, input_state=name,
                            teleport_fidelity=ctx.teleport_fidelity if ctx.success else None,
                            link_fidelities=[ctx.link_fidelity[i] for i in sorted(ctx.link_fidelity)],

@@ -28,6 +28,7 @@ class BackendConfig:
     max_attempts: int = 100            # tentativas de geração de EPR por enlace
     slot_duration_ns: float = 1e6      # duração de um timeslot em tempo simulado
     timeout_margin: float = 1.1        # margem sobre o RTT para dar timeout na tentativa
+    poll_ns: float = 1000.0            # reconferência periódica dos protocolos em espera (ns simulados)
     use_density_matrix: bool = True    # formalismo DM (necessário p/ fidelidade determinística com ruído)
 
     def to_dict(self):

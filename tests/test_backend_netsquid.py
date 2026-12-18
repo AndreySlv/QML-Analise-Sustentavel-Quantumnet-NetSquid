@@ -98,3 +98,13 @@ def test_metricas_vem_das_execucoes():
     assert s["transfers"] == 1 and s["epr_links"] == 6
     assert s["mean_teleport_fidelity"] == pytest.approx(sum(res.teleport_fidelities) / 3)
     assert 0.0 < s["mean_teleport_fidelity"] <= 1.0
+
+
+def test_estresse_rota_longa_sem_travamentos():
+    """Regressão: rodadas de 6 saltos não podem travar (mensagens de correção simultâneas)."""
+    cfg = dict(channel=ChannelConfig(length_km=10.0, attenuation_db_per_km=0.2, depolar_prob_per_km=0.002),
+               memory=MemoryConfig(t1_ns=1e7, t2_ns=5e6), max_attempts=200)
+    eng = make_engine(7, seed=512, **cfg)
+    rota = list(range(6, -1, -1))
+    falhas = [r.fail_reason for r in (eng.run_round(rota) for _ in range(150)) if not r.success]
+    assert not falhas, falhas[:3]

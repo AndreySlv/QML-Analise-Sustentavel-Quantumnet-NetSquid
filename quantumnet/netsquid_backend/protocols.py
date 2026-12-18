@@ -3,6 +3,10 @@
 Toda a comunicação entre nós passa por canais NetSquid (quânticos e clássicos); o tempo é o
 tempo simulado do NetSquid. Operações locais (CNOT, H, medição) são ideais; ruído vem dos canais
 (perda, despolarização, atraso) e das memórias (T1/T2).
+
+Sincronização "por nível": ao acordar (por evento OU por um timer de reconferência), cada protocolo
+reconfere o estado real (flags e filas das portas) em vez de confiar só em notificações de evento.
+Há um prazo por rodada (ctx.deadline) para que falhas reais não gerem espera infinita.
 """
 import netsquid as ns
 import netsquid.qubits.qubitapi as qapi
@@ -25,10 +29,29 @@ def _pop(mem, pos):
     return items[0] if items else None
 
 
+def _expired(ctx):
+    return ctx.fail_reason is not None or ns.sim_time() > ctx.deadline
+
+
 def _wait_success(proto, other):
-    """Espera `other.success` (checa a flag antes: sinais passados não são reemitidos)."""
+    """Espera `other.success`. Devolve False se a rodada falhou/expirou."""
     while not other.success:
-        yield proto.await_signal(other, Signals.SUCCESS)
+        if _expired(proto.ctx):
+            return False
+        yield proto.await_signal(other, Signals.SUCCESS) | proto.await_timer(proto.ctx.poll_ns)
+    return True
+
+
+def _wait_message(proto, key):
+    """Espera uma mensagem da caixa de correio `key=(nó, porta)`. Confere antes e a cada despertar."""
+    mb = proto.ctx.engine.mailbox
+    msg = mb.get(key)
+    while msg is None:
+        if _expired(proto.ctx):
+            return None
+        yield mb.expr() | proto.await_timer(proto.ctx.poll_ns)
+        msg = mb.get(key)
+    return msg
 
 
 class RoundContext:
@@ -41,6 +64,13 @@ class RoundContext:
         self.fail_reason = None
         self.t_start = ns.sim_time()
         self.t_end = self.t_start
+        self.poll_ns = engine.config.poll_ns
+        timeouts = sum(engine.link_timeout_ns(a, b) for a, b in zip(route, route[1:]))
+        self.deadline = self.t_start + min(engine.config.max_attempts, 50) * timeouts + 1e6
+        self.trace = []
+
+    def log(self, msg):
+        self.trace.append(f"{ns.sim_time():.0f}ns {msg}")
 
 
 class LinkSenderProtocol(NodeProtocol):
@@ -55,18 +85,30 @@ class LinkSenderProtocol(NodeProtocol):
     def run(self):
         eng, mem = self.ctx.engine, self.node.qmemory
         qport = self.node.ports[f"qout_{self.nbr}"]
-        cport = self.node.ports[f"cin_{self.nbr}"]
+        ckey = (self.node.ID, f"cin_{self.nbr}")
         timeout = eng.link_timeout_ns(self.node.ID, self.nbr)
         for attempt in range(1, eng.config.max_attempts + 1):
+            if _expired(self.ctx):
+                return
             self.ctx.link_attempts[self.hop] = attempt
             qa, qb = qapi.create_qubits(2)
             qapi.operate(qa, H)
             qapi.operate([qa, qb], CNOT)
             mem.put([qa], positions=[POS_R])
             qport.tx_output(Message([qb]))
-            ev = yield self.await_port_input(cport) | self.await_timer(timeout)
-            if ev.first_term.value:
-                cport.rx_input()
+            t_end = ns.sim_time() + timeout
+            acked = False
+            while True:
+                remaining = t_end - ns.sim_time()
+                if remaining <= 1e-6:
+                    acked = eng.mailbox.get(ckey) is not None
+                    break
+                yield eng.mailbox.expr() | self.await_timer(remaining)
+                if eng.mailbox.get(ckey) is not None:
+                    acked = True
+                    break
+            if acked:
+                self.ctx.log(f"ack ok hop{self.hop} (tentativa {attempt})")
                 self.success = True
                 self.send_signal(Signals.SUCCESS)
                 return
@@ -76,7 +118,8 @@ class LinkSenderProtocol(NodeProtocol):
 
 
 class LinkReceiverProtocol(NodeProtocol):
-    """Nó i+1: recebe o qubit pelo canal quântico, guarda na memória e envia ACK."""
+    """Nó i+1: recebe o qubit pelo canal quântico, guarda na memória, mede a fidelidade do par
+    (visão de simulador) e envia ACK."""
 
     def __init__(self, node, nbr, hop, ctx):
         super().__init__(node=node, name=f"link_recv_{hop}")
@@ -85,37 +128,43 @@ class LinkReceiverProtocol(NodeProtocol):
 
     def run(self):
         mem = self.node.qmemory
-        qport = self.node.ports[f"qin_{self.nbr}"]
+        qkey = (self.node.ID, f"qin_{self.nbr}")
         cport = self.node.ports[f"cout_{self.nbr}"]
         while True:
-            yield self.await_port_input(qport)
-            msg = qport.rx_input()
-            if msg is None or not msg.items or msg.items[0] is None:
+            msg = yield from _wait_message(self, qkey)
+            if msg is None:
+                return
+            if not msg.items or msg.items[0] is None:
                 continue
             _discard([_pop(mem, POS_L)])
             mem.put([msg.items[0]], positions=[POS_L])
-            # medição (visão de simulador) da fidelidade do par no instante da chegada, antes de qualquer
-            # outro protocolo poder consumir a memória: a metade do remetente já está em POS_R dele
+            # a metade do remetente já está em POS_R dele (foi guardada antes do envio)
             qa_now = self.ctx.engine.nodes[self.nbr].qmemory.peek([POS_R])[0]
             qb_now = mem.peek([POS_L])[0]
             self.ctx.link_fidelity[self.hop] = float(qapi.fidelity([qa_now, qb_now], ks.b00, squared=True))
             cport.tx_output(Message(["ack"]))
+            self.ctx.log(f"qubit recebido hop{self.hop} no nó {self.node.ID}; ack enviado")
             self.success = True
             self.send_signal(Signals.SUCCESS)
             return
 
 
 class SwapProtocol(NodeProtocol):
-    """Nó interior: espera os dois enlaces, mede em base de Bell e envia (z, x) rumo a Bob."""
+    """Nó interior: espera os dois enlaces, mede em base de Bell, combina (XOR) o resultado com a
+    correção acumulada que vem do nó anterior e envia UMA mensagem acumulada rumo a Bob."""
 
-    def __init__(self, node, nbr_next, left, right, ctx):
+    def __init__(self, node, prev, nbr_next, left, right, ctx):
         super().__init__(node=node, name=f"swap_{node.ID}")
-        self.nbr_next, self.left, self.right, self.ctx = nbr_next, left, right, ctx
+        self.prev, self.nbr_next, self.left, self.right, self.ctx = prev, nbr_next, left, right, ctx
         self.success = False
+        self.stage = "espera_enlaces"
 
     def run(self):
-        yield from _wait_success(self, self.left)
-        yield from _wait_success(self, self.right)
+        if not (yield from _wait_success(self, self.left)):
+            return
+        if not (yield from _wait_success(self, self.right)):
+            return
+        self.stage = "bsm"
         mem = self.node.qmemory
         ql, qr = _pop(mem, POS_L), _pop(mem, POS_R)
         qapi.operate([ql, qr], CNOT)
@@ -123,30 +172,21 @@ class SwapProtocol(NodeProtocol):
         z = int(qapi.measure(ql)[0])
         x = int(qapi.measure(qr)[0])
         _discard([ql, qr])
-        self.node.ports[f"cout_{self.nbr_next}"].tx_output(Message([("corr", z, x)]))
+        self.stage = "espera_msg"
+        self.ctx.log(f"swap nó {self.node.ID}: BSM feita, esperando correção de {self.prev}")
+        msg = yield from _wait_message(self, (self.node.ID, f"cin_{self.prev}"))
+        if msg is None:
+            return
+        _, uz, ux = msg.items[0]
+        self.node.ports[f"cout_{self.nbr_next}"].tx_output(Message([("corr", z ^ uz, x ^ ux)]))
+        self.ctx.log(f"swap nó {self.node.ID}: recebeu de {self.prev}, enviou a {self.nbr_next}")
+        self.stage = "feito"
         self.success = True
         self.send_signal(Signals.SUCCESS)
 
 
-class ForwardProtocol(NodeProtocol):
-    """Nó interior: encaminha mensagens clássicas de correção rumo a Bob."""
-
-    def __init__(self, node, prev, nxt, ctx):
-        super().__init__(node=node, name=f"fwd_{node.ID}")
-        self.prev, self.nxt, self.ctx = prev, nxt, ctx
-
-    def run(self):
-        inp, out = self.node.ports[f"cin_{self.prev}"], self.node.ports[f"cout_{self.nxt}"]
-        while True:
-            yield self.await_port_input(inp)
-            msg = inp.rx_input()
-            while msg is not None:
-                out.tx_output(Message(list(msg.items)))
-                msg = inp.rx_input()
-
-
 class AliceProtocol(NodeProtocol):
-    """Origem: espera o 1º enlace, teleporta o qubit de dados e envia (z, x) a Bob."""
+    """Origem: espera o 1º enlace, teleporta o qubit de dados e envia (z, x) ao próximo nó."""
 
     def __init__(self, node, nbr_next, first_link, ctx):
         super().__init__(node=node, name="alice")
@@ -154,7 +194,8 @@ class AliceProtocol(NodeProtocol):
         self.success = False
 
     def run(self):
-        yield from _wait_success(self, self.first_link)
+        if not (yield from _wait_success(self, self.first_link)):
+            return
         mem = self.node.qmemory
         d, a = _pop(mem, POS_D), _pop(mem, POS_R)
         qapi.operate([d, a], CNOT)
@@ -163,30 +204,30 @@ class AliceProtocol(NodeProtocol):
         x = int(qapi.measure(a)[0])
         _discard([d, a])
         self.node.ports[f"cout_{self.nbr_next}"].tx_output(Message([("corr", z, x)]))
+        self.ctx.log(f"alice enviou correção a {self.nbr_next}")
         self.success = True
         self.send_signal(Signals.SUCCESS)
 
 
 class BobProtocol(NodeProtocol):
-    """Destino: acumula as correções (k-1 swaps + 1 teleporte), aplica Pauli e mede a fidelidade."""
+    """Destino: recebe a correção acumulada (swaps + teleporte), aplica Pauli e mede a fidelidade."""
 
     def __init__(self, node, prev, last_link, ctx):
         super().__init__(node=node, name="bob")
         self.prev, self.last_link, self.ctx = prev, last_link, ctx
+        self.got = 0          # mensagens de correção recebidas (diagnóstico; esperado: 1)
+        self.stage = "espera_msg"
 
     def run(self):
-        inp = self.node.ports[f"cin_{self.prev}"]
-        zs = xs = got = 0
-        while got < self.ctx.k:
-            yield self.await_port_input(inp)
-            msg = inp.rx_input()
-            while msg is not None:
-                _, z, x = msg.items[0]
-                zs ^= z
-                xs ^= x
-                got += 1
-                msg = inp.rx_input()
-        yield from _wait_success(self, self.last_link)
+        msg = yield from _wait_message(self, (self.node.ID, f"cin_{self.prev}"))
+        if msg is None:
+            return
+        _, zs, xs = msg.items[0]
+        self.got = 1
+        self.stage = "espera_enlace"
+        self.ctx.log("bob recebeu a correção")
+        if not (yield from _wait_success(self, self.last_link)):
+            return
         q = _pop(self.node.qmemory, POS_L)
         if xs:
             qapi.operate(q, X)
